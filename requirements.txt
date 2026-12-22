@@ -1,0 +1,6 @@
+torch==2.14.1
+numpy<2
+matplotlib
+tqdm
+regex
+pytest
