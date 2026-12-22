@@ -83,9 +83,28 @@ def test_advantages():
 
 def test_grpo_loss():
     old, mask, adv = torch.tensor([[.5, .5], [.5, .5]]), torch.tensor([[0., 1.], [0., 1.]]), torch.tensor([.5, -.5])
-    assert t2.grpo_loss(old, old, mask, adv, .2).item() == pytest.approx(0, abs=1e-6)
+    assert t2.grpo_loss(old, old, mask, adv, .2, 2).item() == pytest.approx(0, abs=1e-6)
     up = torch.tensor([[.5, .9], [.5, .5]])          # 比1.8は1.2に切られる: -(1.2*.5 - .5)/2
-    assert t2.grpo_loss(up, old, mask, adv, .2).item() == pytest.approx(-.05, abs=1e-5)
+    assert t2.grpo_loss(up, old, mask, adv, .2, 2).item() == pytest.approx(-.05, abs=1e-5)
     p = old.clone().requires_grad_()
-    t2.grpo_loss(p, old, mask, adv, .2).backward()
+    t2.grpo_loss(p, old, mask, adv, .2, 2).backward()
     assert p.grad[0, 1] < 0 < p.grad[1, 1] and p.grad[:, 0].abs().sum() == 0  # 良い応答の確率を上げ、プロンプトは無視
+
+def test_active_rows_keep_loss_and_grad(tok, model):
+    """アドバンテージ0の行を省いても、損失と勾配が全行での計算と一致する"""
+    adv = torch.tensor([0., 0., 0., 0., .75, -.25, -.25, -.25])
+    keep = t2.active_rows(adv.tolist(), multiple=4)
+    assert sorted(keep) == [4, 5, 6, 7]
+    assert len(t2.active_rows([0.] * 8, multiple=4)) == 4
+    ids = torch.randint(0, 999, (8, 10), generator=torch.Generator().manual_seed(0))
+    mask = torch.ones(8, 9); mask[:, :5] = 0
+    model.eval()
+    res = []
+    for k in (list(range(8)), keep):
+        model.zero_grad()
+        p = t2.token_probs(model, ids[k])
+        loss = t2.grpo_loss(p, p.detach() * .95, mask[k], adv[k], .2, 8)
+        loss.backward()
+        res.append((loss.item(), model.blocks[0].attn.W_q.weight.grad.clone()))
+    assert res[0][0] == pytest.approx(res[1][0], abs=1e-6)
+    assert torch.allclose(res[0][1], res[1][1], atol=1e-6)

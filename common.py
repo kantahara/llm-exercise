@@ -31,35 +31,57 @@ def set_seed(seed):
     random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
 
 
+def forward_cached(model, ids, pos, cache):
+    """KVキャッシュつきの順伝播。ids, pos は (行数, 今回のトークン数)。位置番号 = キャッシュの格納位置とし、
+    自分より後ろの位置（未使用や詰め物）はマスクする。計算内容は codebot/model.py の forward と同じ。"""
+    x = model.embed(ids) + model.pos_embed(pos)
+    B, C, _ = x.shape
+    slots = torch.arange(cache[0][0].size(2), device=ids.device)
+    mask = (slots > pos[:, :, None])[:, None]                          # (B, 1, C, L)
+    for block, (K, V) in zip(model.blocks, cache):
+        at, h = block.attn, block.norm1(x)
+        q, k, v = (W(h).view(B, C, at.n_head, at.head_dim).transpose(1, 2) for W in (at.W_q, at.W_k, at.W_v))
+        idx = pos[:, None, :, None].expand_as(k)
+        K.scatter_(2, idx, k); V.scatter_(2, idx, v)
+        w = (q @ K.transpose(-2, -1) / at.head_dim ** 0.5).masked_fill(mask, float('-inf')).softmax(-1)
+        x = x + at.W_o((w @ V).transpose(1, 2).reshape(B, C, -1))
+        x = x + block.ffn(block.norm2(x))
+    return model.norm(x)
+
+
 @torch.no_grad()
 def generate_batch(model, prompt_ids, end_id, max_new_tokens, temperature):
     """複数プロンプトをまとめて生成。戻り値は (応答トークン列, 終了トークンで止まったか) のリスト。
-    因果マスクのモデルなので、右パディングして各行の最終位置のロジットを読めば1件ずつの生成と同じになる。"""
+    公式の generate（1件ずつ、キャッシュなし）と温度0で一致することを tests で確認している。"""
     was_training = model.training
     model.eval()
     device = next(model.parameters()).device
-    lens = torch.tensor([len(p) for p in prompt_ids], device=device)
-    n, longest = len(prompt_ids), int(lens.max())
-    assert longest + max_new_tokens <= model.max_context_len
-    ids = torch.zeros(n, longest + max_new_tokens, dtype=torch.long, device=device)
-    for r, p in enumerate(prompt_ids):
-        ids[r, :len(p)] = torch.tensor(p, device=device)
-    rows, start = torch.arange(n, device=device), lens.clone()
-    done = torch.zeros(n, dtype=torch.bool, device=device)
+    n, longest = len(prompt_ids), max(map(len, prompt_ids))
+    L = longest + max_new_tokens
+    assert L <= model.max_context_len
+    ids = torch.tensor([p + [0] * (longest - len(p)) for p in prompt_ids], device=device)
+    pos = torch.tensor([len(p) for p in prompt_ids], device=device)[:, None]
+    at = model.blocks[0].attn
+    cache = [tuple(torch.zeros(n, at.n_head, L, at.head_dim, device=device) for _ in 'kv') for _ in model.blocks]
+    h = forward_cached(model, ids, torch.arange(longest, device=device).expand(n, -1), cache)
+    h = h.gather(1, (pos - 1)[:, :, None].expand(-1, -1, h.size(-1)))   # 各行の最後のトークン
+    out, done = [], torch.zeros(n, 1, dtype=torch.bool, device=device)
     for step in range(max_new_tokens):
-        logits = model(ids[:, :longest + step])[rows, lens - 1]
-        if temperature == 0:
-            nxt = logits.argmax(-1)
-        else:
-            nxt = torch.multinomial(F.softmax(logits / temperature, -1), 1).squeeze(-1)
-        done = done | (nxt == end_id)
-        ids[rows[~done], lens[~done]] = nxt[~done]
-        lens = torch.where(done, lens, lens + 1)
-        if done.all():
+        logits = model.unembed(h[:, 0])
+        nxt = logits.argmax(-1, keepdim=True) if temperature == 0 else \
+            torch.multinomial(F.softmax(logits / temperature, -1), 1)
+        nxt = torch.where(done, end_id, nxt)       # 終了した行は以後ずっと終了トークン
+        done = nxt == end_id
+        out.append(nxt)
+        if step + 1 == max_new_tokens or (step % 4 == 3 and done.all()):
             break
+        h = forward_cached(model, nxt, pos, cache)
+        pos = pos + 1
     model.train(was_training)
-    ids, start, lens, done = ids.cpu(), start.tolist(), lens.tolist(), done.tolist()
-    return [(ids[r, start[r]:lens[r]].tolist(), done[r]) for r in range(n)]
+    res = []
+    for r in torch.cat(out, 1).tolist():
+        res.append((r[:r.index(end_id)], True) if end_id in r else (r, False))
+    return res
 
 
 def generate_texts(model, tok, prompts, max_new_tokens, temperature, batch=128):

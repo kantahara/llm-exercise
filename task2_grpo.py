@@ -27,8 +27,8 @@ def filter_sft(data, held):
 
 
 def sft_batch(samples, device):
-    """公式と同じくプロンプト部分は損失に含めない。詰め物はバッチ内の最長に合わせる（損失は同じで速い）"""
-    width = max(len(i) for i, _ in samples)
+    """公式と同じくプロンプト部分は損失に含めない。詰め物はバッチ内の最長（16の倍数に切り上げ）に合わせる（損失は同じで速い）"""
+    width = min(256, -(-max(len(i) for i, _ in samples) // 16) * 16)
     x = torch.tensor([i + [0] * (width - len(i)) for i, _ in samples], device=device)
     y = torch.tensor([l + [-100] * (width - len(l)) for _, l in samples], device=device)
     return x, y
@@ -63,10 +63,18 @@ def token_probs(model, ids):
     return p.gather(-1, ids[:, 1:, None]).squeeze(-1)
 
 
-def grpo_loss(probs, old_probs, mask, adv, eps):
+def grpo_loss(probs, old_probs, mask, adv, eps, n_samples):
     ratio, adv = probs / (old_probs + 1e-8), adv[:, None]
     obj = torch.min(ratio * adv, ratio.clamp(1 - eps, 1 + eps) * adv) * mask
-    return -obj.sum() / probs.size(0)
+    return -obj.sum() / n_samples
+
+
+def active_rows(adv, multiple=32):
+    """アドバンテージが0の行（全問正解・全問不正解のグループ）は損失も勾配も0なので計算から省く。
+    行数は multiple の倍数にそろえ、足りない分は0の行で埋める"""
+    order = sorted(range(len(adv)), key=lambda i: adv[i] == 0)
+    n = sum(a != 0 for a in adv)
+    return order[:min(len(adv), max(1, -(-n // multiple)) * multiple)]
 
 
 def advantages(rewards, group_size):
@@ -93,6 +101,7 @@ def train_grpo(model, tok, train, held, cfg, rng):
     device = next(model.parameters()).device
     opt = torch.optim.AdamW(model.parameters(), lr=cfg['grpo_lr'])
     enc = {p: tok.encode(alpaca(f'{p[0]}+{p[1]}=')) for p in train}
+    t0 = time.time()
     log, it, G = [], epochs(train, cfg['batch_size'], rng), cfg['group_size']
     for i in range(cfg['grpo_iters']):
         probs = [p for p in next(it) for _ in range(G)]
@@ -100,7 +109,9 @@ def train_grpo(model, tok, train, held, cfg, rng):
         # 更新前の自分自身で生成するので、旧モデルの確率は更新前に計算しておけばよい（モデルの複製は不要）
         outs = generate_batch(model, prompts, tok.end_token_id, cfg['max_new_tokens'], 1.0)
         rewards = [float(last_number(tok.decode(o), a + b)) for (o, _), (a, b) in zip(outs, probs)]
-        adv = advantages(rewards, G).to(device)
+        adv = advantages(rewards, G)
+        keep, n_samples = active_rows(adv.tolist()), len(probs)
+        adv, prompts, outs = adv[keep].to(device), [prompts[k] for k in keep], [outs[k] for k in keep]
         width = max(len(p) + len(o) for p, (o, _) in zip(prompts, outs))
         ids = torch.tensor([(p + o) + [0] * (width - len(p) - len(o)) for p, (o, _) in zip(prompts, outs)], device=device)
         mask = torch.tensor([[0.] * len(p) + [1.] * len(o) + [0.] * (width - len(p) - len(o))
@@ -110,7 +121,7 @@ def train_grpo(model, tok, train, held, cfg, rng):
             old = token_probs(model, ids)
         model.train()
         for _ in range(cfg['updates_per_generation']):
-            loss = grpo_loss(token_probs(model, ids), old, mask, adv, cfg['epsilon'])
+            loss = grpo_loss(token_probs(model, ids), old, mask, adv, cfg['epsilon'], n_samples)
             opt.zero_grad(); loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
@@ -118,6 +129,7 @@ def train_grpo(model, tok, train, held, cfg, rng):
         if (i + 1) % cfg['eval_interval'] == 0:
             rec['train_acc'] = evaluate(model, tok, train)['greedy_acc']
             rec['held_acc'] = evaluate(model, tok, held)['greedy_acc']
+            print(f"seed{cfg['seed']} {rec} {time.time() - t0:.0f}s", flush=True)
         log.append(rec)
     return log
 

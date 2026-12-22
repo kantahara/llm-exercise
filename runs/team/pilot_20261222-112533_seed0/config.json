@@ -1,0 +1,29 @@
+{
+ "config": {
+  "seed": 0,
+  "split_seed": 0,
+  "batch_size": 32,
+  "sft_iters": 50,
+  "sft_lr": 0.0003,
+  "grpo_iters": 25,
+  "grpo_lr": 7e-06,
+  "group_size": 8,
+  "updates_per_generation": 2,
+  "epsilon": 0.2,
+  "max_new_tokens": 16,
+  "eval_interval": 25,
+  "eval_samples": 32
+ },
+ "git": {
+  "commit": "5be3b674621ac505a13b66a8e4860ef8b0322ebc",
+  "dirty_code": true
+ },
+ "official_repo_commit": "c9b6e2ed531b08dd9f451a091a34e9645148e2e2",
+ "env": {
+  "python": "3.10.4",
+  "torch": "2.14.1",
+  "os": "macOS-26.6.2-arm64-arm-64bit",
+  "chip": "Apple M4",
+  "device": "mps"
+ }
+}
